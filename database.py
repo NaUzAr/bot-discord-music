@@ -120,6 +120,56 @@ async def init_db():
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS voice_log_settings (
+                guild_id INTEGER PRIMARY KEY,
+                log_channel_id INTEGER NOT NULL,
+                log_joins INTEGER DEFAULT 1,
+                ignore_bots INTEGER DEFAULT 1,
+                watch_all INTEGER DEFAULT 0
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS voice_log_targets (
+                guild_id INTEGER NOT NULL,
+                voice_channel_id INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, voice_channel_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS voice_active_sessions (
+                guild_id INTEGER NOT NULL,
+                voice_channel_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                joined_at REAL NOT NULL,
+                PRIMARY KEY (guild_id, voice_channel_id, user_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS voice_session_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                voice_channel_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                joined_at REAL NOT NULL,
+                left_at REAL NOT NULL,
+                duration_seconds INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_voice_history_guild_ch ON voice_session_history(guild_id, voice_channel_id, left_at)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_voice_history_guild_user ON voice_session_history(guild_id, user_id, left_at)"
+        )
         await db.commit()
     logger.info("📦 SQLite database initialized (async).")
 
@@ -738,6 +788,293 @@ async def get_all_channel_mirrors() -> List[Dict[str, Any]]:
                 return [_row_to_mirror_dict(row) for row in rows]
     except Exception as e:
         logger.error(f"Gagal memuat channel mirrors: {e}")
+        return []
+
+
+# ─── Voice Channel Duration & Session Log ────────────────────────────
+async def set_voice_log_config(
+    guild_id: int,
+    log_channel_id: int,
+    log_joins: bool = True,
+    ignore_bots: bool = True,
+    watch_all: bool = False,
+):
+    """Simpan atau perbarui konfigurasi log durasi voice untuk sebuah server."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO voice_log_settings (guild_id, log_channel_id, log_joins, ignore_bots, watch_all)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                log_channel_id = excluded.log_channel_id,
+                log_joins = excluded.log_joins,
+                ignore_bots = excluded.ignore_bots,
+                watch_all = excluded.watch_all
+            """,
+            (
+                guild_id,
+                log_channel_id,
+                1 if log_joins else 0,
+                1 if ignore_bots else 0,
+                1 if watch_all else 0,
+            ),
+        )
+        await db.commit()
+
+
+async def disable_voice_log(guild_id: int) -> bool:
+    """Matikan konfigurasi log durasi voice & bersihkan sesi aktif server."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "DELETE FROM voice_log_settings WHERE guild_id = ?", (guild_id,)
+        )
+        await db.execute(
+            "DELETE FROM voice_active_sessions WHERE guild_id = ?", (guild_id,)
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def get_all_voice_log_configs() -> Dict[int, Dict[str, Any]]:
+    """Memuat seluruh konfigurasi voice log saat startup."""
+    result: Dict[int, Dict[str, Any]] = {}
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                "SELECT guild_id, log_channel_id, log_joins, ignore_bots, watch_all FROM voice_log_settings"
+            ) as cursor:
+                for row in await cursor.fetchall():
+                    result[row[0]] = {
+                        "guild_id": row[0],
+                        "log_channel_id": row[1],
+                        "log_joins": bool(row[2]),
+                        "ignore_bots": bool(row[3]),
+                        "watch_all": bool(row[4]),
+                    }
+    except Exception as e:
+        logger.error(f"Gagal memuat voice log configs: {e}")
+    return result
+
+
+async def add_voice_log_target(guild_id: int, voice_channel_id: int):
+    """Tambahkan voice channel ke daftar channel yang dipantau log durasinya."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO voice_log_targets (guild_id, voice_channel_id) VALUES (?, ?)",
+            (guild_id, voice_channel_id),
+        )
+        await db.commit()
+
+
+async def remove_voice_log_target(guild_id: int, voice_channel_id: int) -> bool:
+    """Hapus voice channel dari daftar pemantauan."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "DELETE FROM voice_log_targets WHERE guild_id = ? AND voice_channel_id = ?",
+            (guild_id, voice_channel_id),
+        )
+        await db.execute(
+            "DELETE FROM voice_active_sessions WHERE guild_id = ? AND voice_channel_id = ?",
+            (guild_id, voice_channel_id),
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def get_all_voice_log_targets() -> Dict[int, set]:
+    """Memuat daftar voice channel yang dipantau per server."""
+    result: Dict[int, set] = {}
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                "SELECT guild_id, voice_channel_id FROM voice_log_targets"
+            ) as cursor:
+                for gid, vcid in await cursor.fetchall():
+                    result.setdefault(gid, set()).add(vcid)
+    except Exception as e:
+        logger.error(f"Gagal memuat voice log targets: {e}")
+    return result
+
+
+async def upsert_voice_active_session(
+    guild_id: int, voice_channel_id: int, user_id: int, joined_at: float
+):
+    """Simpan waktu masuk member ke voice channel agar tahan restart bot."""
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                INSERT INTO voice_active_sessions (guild_id, voice_channel_id, user_id, joined_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id, voice_channel_id, user_id) DO UPDATE SET
+                    joined_at = excluded.joined_at
+                """,
+                (guild_id, voice_channel_id, user_id, joined_at),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.error(f"Gagal menyimpan sesi aktif voice: {e}")
+
+
+async def remove_voice_active_session(
+    guild_id: int, voice_channel_id: int, user_id: int
+):
+    """Hapus sesi aktif member saat meninggalkan voice channel."""
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "DELETE FROM voice_active_sessions WHERE guild_id = ? AND voice_channel_id = ? AND user_id = ?",
+                (guild_id, voice_channel_id, user_id),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.error(f"Gagal menghapus sesi aktif voice: {e}")
+
+
+async def get_all_voice_active_sessions() -> Dict[tuple, float]:
+    """Memuat seluruh sesi aktif voice yang tersimpan saat startup."""
+    sessions: Dict[tuple, float] = {}
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                "SELECT guild_id, voice_channel_id, user_id, joined_at FROM voice_active_sessions"
+            ) as cursor:
+                for gid, vcid, uid, joined_at in await cursor.fetchall():
+                    sessions[(gid, vcid, uid)] = float(joined_at)
+    except Exception as e:
+        logger.error(f"Gagal memuat sesi aktif voice: {e}")
+    return sessions
+
+
+async def record_voice_session_history(
+    guild_id: int,
+    voice_channel_id: int,
+    user_id: int,
+    joined_at: float,
+    left_at: float,
+    duration_seconds: int,
+):
+    """Simpan riwayat sesi voice yang sudah selesai ke SQLite."""
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                INSERT INTO voice_session_history
+                (guild_id, voice_channel_id, user_id, joined_at, left_at, duration_seconds)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (guild_id, voice_channel_id, user_id, joined_at, left_at, max(0, duration_seconds)),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.error(f"Gagal mencatat riwayat sesi voice: {e}")
+
+
+async def get_user_channel_voice_summary(
+    guild_id: int, voice_channel_id: int, user_id: int
+) -> Dict[str, int]:
+    """Ambil ringkasan total durasi & jumlah sesi seorang member pada voice channel tertentu."""
+    try:
+        now = datetime.now(timezone.utc)
+        day_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc).timestamp()
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                """
+                SELECT
+                    COALESCE(SUM(duration_seconds), 0),
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN left_at >= ? THEN duration_seconds ELSE 0 END), 0)
+                FROM voice_session_history
+                WHERE guild_id = ? AND voice_channel_id = ? AND user_id = ?
+                """,
+                (day_start, guild_id, voice_channel_id, user_id),
+            ) as cursor:
+                row = await cursor.fetchone()
+                return {
+                    "total_seconds": int(row[0] or 0),
+                    "session_count": int(row[1] or 0),
+                    "today_seconds": int(row[2] or 0),
+                }
+    except Exception as e:
+        logger.error(f"Gagal mengambil ringkasan voice channel user: {e}")
+        return {"total_seconds": 0, "session_count": 0, "today_seconds": 0}
+
+
+async def get_voice_channel_leaderboard(
+    guild_id: int, voice_channel_id: Optional[int] = None, limit: int = 10
+) -> List[tuple]:
+    """Ambil peringkat durasi member pada voice channel tertentu atau seluruh channel terpantau."""
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            if voice_channel_id is not None:
+                query = """
+                    SELECT user_id, SUM(duration_seconds) AS total_sec, COUNT(*) AS sessions
+                    FROM voice_session_history
+                    WHERE guild_id = ? AND voice_channel_id = ?
+                    GROUP BY user_id
+                    ORDER BY total_sec DESC
+                    LIMIT ?
+                """
+                params = (guild_id, voice_channel_id, limit)
+            else:
+                query = """
+                    SELECT user_id, SUM(duration_seconds) AS total_sec, COUNT(*) AS sessions
+                    FROM voice_session_history
+                    WHERE guild_id = ?
+                    GROUP BY user_id
+                    ORDER BY total_sec DESC
+                    LIMIT ?
+                """
+                params = (guild_id, limit)
+            async with db.execute(query, params) as cursor:
+                return await cursor.fetchall()
+    except Exception as e:
+        logger.error(f"Gagal mengambil leaderboard voice channel: {e}")
+        return []
+
+
+async def get_voice_session_history(
+    guild_id: int,
+    voice_channel_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    limit: int = 15,
+) -> List[Dict[str, Any]]:
+    """Ambil daftar riwayat sesi naik-turun voice terbaru."""
+    try:
+        conditions = ["guild_id = ?"]
+        params: list = [guild_id]
+        if voice_channel_id is not None:
+            conditions.append("voice_channel_id = ?")
+            params.append(voice_channel_id)
+        if user_id is not None:
+            conditions.append("user_id = ?")
+            params.append(user_id)
+        params.append(limit)
+        where_sql = " AND ".join(conditions)
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                f"""
+                SELECT user_id, voice_channel_id, joined_at, left_at, duration_seconds
+                FROM voice_session_history
+                WHERE {where_sql}
+                ORDER BY left_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ) as cursor:
+                rows = await cursor.fetchall()
+                return [
+                    {
+                        "user_id": r[0],
+                        "voice_channel_id": r[1],
+                        "joined_at": float(r[2]),
+                        "left_at": float(r[3]),
+                        "duration_seconds": int(r[4]),
+                    }
+                    for r in rows
+                ]
+    except Exception as e:
+        logger.error(f"Gagal mengambil riwayat voice session: {e}")
         return []
 
 

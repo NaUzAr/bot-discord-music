@@ -64,6 +64,14 @@ from podcast_manager import (
 )
 from message_logger import MessageLogger
 from mirror_manager import ChannelMirrorManager
+from voice_logger import (
+    VoiceChannelLogger,
+    format_voice_duration,
+    format_hms,
+    is_admin_only_channel,
+    lock_channel_for_admin_only,
+    create_admin_only_log_channel,
+)
 
 import sys
 import signal
@@ -354,6 +362,65 @@ def _build_mirror_list_embed(
     return embed
 
 
+def _is_strict_admin(member: Any) -> bool:
+    """Cek apakah user memiliki izin Administrator (khusus Admin & Pemilik Server)."""
+    if not isinstance(member, discord.Member):
+        return False
+    return member.guild_permissions.administrator
+
+
+def _build_voicelog_status_embed(guild: discord.Guild, vlogger: VoiceChannelLogger) -> discord.Embed:
+    """Bangun embed status log durasi voice channel untuk Admin."""
+    cfg = vlogger.get_config(guild.id)
+    if not cfg:
+        return styled_embed(
+            title="🎙️ Status Log Durasi Voice (Admin)",
+            description=(
+                "⚪ **Status:** Nonaktif\n\n"
+                "Gunakan `/voicelog set voice:#nama-voice` untuk mulai mencatat durasi member naik di voice channel tertentu.\n"
+                "*(Jika `channel_log` dikosongkan, bot otomatis membuat `#🔒log-voice-admin` yang hanya bisa dibuka Admin).*"
+            ),
+            color=Theme.IDLE,
+        )
+
+    log_ch = guild.get_channel(cfg["log_channel_id"])
+    if log_ch:
+        priv_str = "🔐 Khusus Admin (`@everyone` diblokir)" if is_admin_only_channel(guild, log_ch) else "⚠️ Terbuka (jalankan `/voicelog lock`)"
+        ch_display = f"{log_ch.mention} — {priv_str}"
+    else:
+        ch_display = f"`Channel tidak ditemukan ({cfg['log_channel_id']})`"
+
+    if cfg.get("watch_all"):
+        targets_str = "🌐 **Semua Voice Channel** (kecuali AFK)"
+    else:
+        target_ids = sorted(vlogger.get_watched_channels(guild.id))
+        if target_ids:
+            parts = []
+            for cid in target_ids:
+                vc_ch = guild.get_channel(cid)
+                parts.append(vc_ch.mention if vc_ch else f"`#{cid}`")
+            targets_str = ", ".join(parts)
+        else:
+            targets_str = "⚠️ *Belum ada voice channel dipilih (`/voicelog watch`)*"
+
+    active_count = sum(1 for (gid, _, _) in vlogger.active_sessions if gid == guild.id)
+    joins_str = "✅ Catat Naik & Turun" if cfg.get("log_joins", True) else "🔴 Hanya Saat Turun (+ Durasi)"
+    bots_str = "✅ Ya" if cfg.get("ignore_bots", True) else "❌ Tidak"
+
+    return styled_embed(
+        title="🎙️ Status Log Durasi Voice (Admin)",
+        description=(
+            f"🟢 **Status:** Aktif\n"
+            f"🔐 **Channel Log:** {ch_display}\n"
+            f"🔊 **Voice Dipantau:** {targets_str}\n"
+            f"📝 **Mode Log:** {joins_str}\n"
+            f"🤖 **Abaikan Bot:** {bots_str}\n"
+            f"👥 **Sedang Naik Sekarang:** `{active_count} sesi aktif`"
+        ),
+        color=Theme.SUCCESS,
+    )
+
+
 def build_now_playing_embed(
     song: Song,
     queue: GuildMusicQueue,
@@ -445,6 +512,9 @@ class RythmVoiceBot(discord.Client):
 
         # Channel Mirroring Proxy Manager
         self.mirror_manager = ChannelMirrorManager(ref_lookup=self.msg_logger.ram_cache.get)
+
+        # Voice Channel Duration & Session Logger (Admin Only)
+        self.voice_logger = VoiceChannelLogger(brand_name=Theme.BRAND_NAME)
         self.start_time = time.time()
 
     def get_guild_voice_client(self, guild_id: int) -> Optional[discord.VoiceClient]:
@@ -471,6 +541,7 @@ class RythmVoiceBot(discord.Client):
         await database.init_db()
         await self.msg_logger.load_configs()
         await self.mirror_manager.load_mirrors()
+        await self.voice_logger.load()
         self.add_view(MusicControlView(bot_instance=self))
         await self.tree.sync()
         logger.info("✅ Slash commands & Persistent views berhasil di-sync!")
@@ -557,6 +628,9 @@ class RythmVoiceBot(discord.Client):
         if not self.flush_voice_activity_loop.is_running():
             self.flush_voice_activity_loop.start()
 
+        # Sinkronkan sesi log durasi voice terhadap member yang sedang di voice saat startup
+        asyncio.create_task(self.voice_logger.sync_on_ready(self))
+
         await self.change_presence(
             activity=discord.Activity(
                 type=discord.ActivityType.listening,
@@ -593,6 +667,9 @@ class RythmVoiceBot(discord.Client):
                 if member.guild.voice_client:
                     self.voice_clients_dict[guild_id] = member.guild.voice_client
             return
+
+        # 2. Catat log durasi naik/turun member pada voice channel terpantau (khusus Admin)
+        await self.voice_logger.handle_voice_state_update(self, member, before, after)
 
     # ─── Event Message (Cache Logger & Prefix Command Fallback) ───────
     async def on_message(self, message: discord.Message):
@@ -883,6 +960,56 @@ class RythmVoiceBot(discord.Client):
                 )
             except Exception as e:
                 await message.reply(f"❌ Gagal membuat webhook mirror: `{e}`")
+            return
+
+        # Command prefix !voicelog (Khusus Admin)
+        if lower_content == "!voicelog" or lower_content.startswith("!voicelog "):
+            if not _is_strict_admin(message.author):
+                await message.reply("❌ Fitur ini khusus untuk **Admin / Pemilik Server**.")
+                return
+            parts = content.split()
+            sub = parts[1].lower() if len(parts) >= 2 else "status"
+            if sub in ("status", "cek"):
+                await message.reply(embed=_build_voicelog_status_embed(message.guild, self.voice_logger))
+            elif sub in ("active", "aktif", "live"):
+                now = time.time()
+                active_rows = [
+                    (vcid, uid, joined_at)
+                    for (gid, vcid, uid), joined_at in self.voice_logger.active_sessions.items()
+                    if gid == message.guild.id
+                ]
+                if not active_rows:
+                    await message.reply("⚪ Tidak ada member yang sedang naik di voice channel terpantau saat ini.")
+                    return
+                lines = []
+                for vcid, uid, joined_at in sorted(active_rows, key=lambda x: x[2]):
+                    dur = max(0, int(now - joined_at))
+                    lines.append(f"• <@{uid}> di <#{vcid}> — ⏱️ `{format_voice_duration(dur)}` (`{format_hms(dur)}`)")
+                embed = styled_embed(
+                    title="🟢 Member Sedang Naik Voice Sekarang",
+                    description="\n".join(lines[:25]),
+                    color=Theme.SUCCESS,
+                )
+                await message.reply(embed=embed)
+            elif sub in ("off", "disable", "mati"):
+                disabled = await self.voice_logger.disable_config(message.guild.id)
+                await message.reply("⏹️ **Log durasi voice dimatikan.**" if disabled else "ℹ️ Log durasi voice memang belum aktif.")
+            elif sub == "lock":
+                cfg = self.voice_logger.get_config(message.guild.id)
+                if not cfg:
+                    await message.reply("⚠️ Belum ada konfigurasi `/voicelog set`.")
+                    return
+                log_ch = message.guild.get_channel(cfg["log_channel_id"])
+                if not isinstance(log_ch, discord.TextChannel):
+                    await message.reply("❌ Channel log tidak ditemukan.")
+                    return
+                await lock_channel_for_admin_only(message.guild, log_ch, actor=message.author)
+                await message.reply(f"🔐 Channel {log_ch.mention} berhasil dikunci khusus **Admin & Bot**!")
+            else:
+                await message.reply(
+                    "ℹ️ Gunakan `/voicelog set voice:#nama-voice` untuk setup otomatis channel privat Admin, "
+                    "atau `!voicelog status` / `!voicelog active` / `!voicelog lock` / `!voicelog off`."
+                )
             return
 
     # ─── Event Log Hapus & Edit Pesan ─────────────────────────────────
@@ -4727,6 +4854,371 @@ async def mirror_remove(interaction: discord.Interaction, mirror_id: int):
 bot.tree.add_command(mirror_group)
 
 
+# ─── Slash Commands: Log Durasi Voice Channel (Khusus Admin) ─────────
+voicelog_group = app_commands.Group(
+    name="voicelog",
+    description="🔐 Log durasi naik/turun member di voice channel tertentu (Khusus Admin)",
+    default_permissions=discord.Permissions(administrator=True),
+)
+
+
+@voicelog_group.command(
+    name="set",
+    description="📌 Aktifkan log durasi voice tertentu ke chat khusus Admin",
+)
+@app_commands.describe(
+    voice="Voice/Stage channel yang ingin dipantau durasinya (kosongkan jika pakai pantau_semua)",
+    channel_log="Channel chat tujuan log (kosongkan agar bot membuat #🔒log-voice-admin privat otomatis)",
+    kunci_admin="Kunci channel_log agar @everyone tidak bisa melihatnya? (default: Ya jika buat baru)",
+    pantau_semua="Pantau semua voice channel di server kecuali AFK? (default: Tidak)",
+    log_masuk="Catat juga saat member naik (🟢), selain saat turun + durasi (🔴)? (default: Ya)",
+    abaikan_bot="Abaikan akun bot? (default: Ya)",
+)
+async def voicelog_set(
+    interaction: discord.Interaction,
+    voice: Optional[Union[discord.VoiceChannel, discord.StageChannel]] = None,
+    channel_log: Optional[discord.TextChannel] = None,
+    kunci_admin: Optional[bool] = None,
+    pantau_semua: bool = False,
+    log_masuk: bool = True,
+    abaikan_bot: bool = True,
+):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message(
+            "❌ Perintah ini hanya dapat digunakan oleh **Admin / Pemilik Server**.",
+            ephemeral=True,
+        )
+        return
+
+    guild = interaction.guild
+    if not guild.me:
+        await interaction.response.send_message("❌ Tidak dapat memverifikasi izin bot.", ephemeral=True)
+        return
+
+    # Jika voice tidak dipilih & tidak pantau_semua, cek voice channel tempat admin sedang berada / target lama
+    existing_targets = bot.voice_logger.get_watched_channels(guild.id)
+    if voice is None and not pantau_semua and not existing_targets:
+        if isinstance(interaction.user, discord.Member) and interaction.user.voice and interaction.user.voice.channel:
+            voice = interaction.user.voice.channel
+        else:
+            await interaction.response.send_message(
+                "⚠️ Pilih parameter `voice:#nama-voice` yang ingin dipantau (atau aktifkan `pantau_semua:True`).",
+                ephemeral=True,
+            )
+            return
+
+    await interaction.response.defer(ephemeral=True)
+
+    created_new = False
+    locked_now = False
+    if channel_log is None:
+        # Cari dulu apakah channel log privat sudah ada agar tidak buat ganda
+        existing_cfg = bot.voice_logger.get_config(guild.id)
+        if existing_cfg:
+            prev_ch = guild.get_channel(existing_cfg["log_channel_id"])
+            if isinstance(prev_ch, discord.TextChannel):
+                channel_log = prev_ch
+
+        if channel_log is None:
+            if not guild.me.guild_permissions.manage_channels:
+                await interaction.followup.send(
+                    "❌ Bot butuh izin **`Manage Channels`** untuk membuat `#🔒log-voice-admin` otomatis, "
+                    "atau silakan buat channel privat sendiri lalu pilih di parameter `channel_log`.",
+                    ephemeral=True,
+                )
+                return
+            try:
+                channel_log = await create_admin_only_log_channel(guild, actor=interaction.user)
+                created_new = True
+                locked_now = True
+            except discord.HTTPException as e:
+                await interaction.followup.send(f"❌ Gagal membuat channel log privat: `{e}`", ephemeral=True)
+                return
+    else:
+        err = _validate_log_channel(guild, channel_log)
+        if err:
+            await interaction.followup.send(err, ephemeral=True)
+            return
+        if kunci_admin is True and not is_admin_only_channel(guild, channel_log):
+            if not guild.me.guild_permissions.manage_channels:
+                await interaction.followup.send(
+                    f"❌ Bot butuh izin **`Manage Channels`** untuk mengunci {channel_log.mention} agar khusus Admin.",
+                    ephemeral=True,
+                )
+                return
+            await lock_channel_for_admin_only(guild, channel_log, actor=interaction.user)
+            locked_now = True
+
+    await bot.voice_logger.set_config(
+        guild_id=guild.id,
+        log_channel_id=channel_log.id,
+        log_joins=log_masuk,
+        ignore_bots=abaikan_bot,
+        watch_all=pantau_semua,
+    )
+
+    seeded = 0
+    if voice is not None:
+        await bot.voice_logger.add_watch_channel(guild.id, voice.id)
+        seeded += await bot.voice_logger.seed_channel_members(guild, voice)
+    elif pantau_semua:
+        for ch in list(guild.voice_channels) + list(guild.stage_channels):
+            if bot.voice_logger.is_channel_watched(guild, ch):
+                seeded += await bot.voice_logger.seed_channel_members(guild, ch)
+
+    targets = bot.voice_logger.get_watched_channels(guild.id)
+    if pantau_semua:
+        target_label = "🌐 Semua Voice Channel (kecuali AFK)"
+    else:
+        target_label = ", ".join(
+            (guild.get_channel(cid).mention if guild.get_channel(cid) else f"`#{cid}`")
+            for cid in sorted(targets)
+        )
+
+    is_private = is_admin_only_channel(guild, channel_log)
+    priv_note = (
+        "🔐 **Terkunci Khusus Admin** (`@everyone` tidak dapat melihat channel ini)"
+        if is_private
+        else "⚠️ **Masih terlihat oleh member biasa** — jalankan `/voicelog lock` untuk mengunci channel ini khusus Admin."
+    )
+    created_note = " *(baru dibuat otomatis)*" if created_new else (" *(baru dikunci)*" if locked_now else "")
+    seed_note = f"\n👥 **Member Sedang di Voice Saat Ini:** `{seeded} orang` langsung mulai dihitung durasinya." if seeded > 0 else ""
+
+    embed = styled_embed(
+        title="✅ Log Durasi Voice Channel Aktif",
+        description=(
+            f"📺 **Channel Log:** {channel_log.mention}{created_note}\n"
+            f"🛡️ **Akses Channel:** {priv_note}\n"
+            f"🔊 **Voice Dipantau:** {target_label}\n"
+            f"📝 **Mode Log:** `{'Naik + Turun & Durasi' if log_masuk else 'Hanya Turun & Durasi'}`\n"
+            f"🤖 **Abaikan Bot:** `{'Ya' if abaikan_bot else 'Tidak'}`"
+            f"{seed_note}"
+        ),
+        color=Theme.SUCCESS,
+    )
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@voicelog_group.command(name="watch", description="➕ Tambah voice channel tertentu ke daftar pemantauan durasi")
+@app_commands.describe(voice="Voice/Stage channel yang ingin ikut dipantau")
+async def voicelog_watch(
+    interaction: discord.Interaction,
+    voice: Union[discord.VoiceChannel, discord.StageChannel],
+):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message("❌ Khusus **Admin / Pemilik Server**.", ephemeral=True)
+        return
+    cfg = bot.voice_logger.get_config(interaction.guild.id)
+    if not cfg:
+        await interaction.response.send_message(
+            "⚠️ Aktifkan dulu via `/voicelog set voice:#nama-voice`.",
+            ephemeral=True,
+        )
+        return
+
+    await bot.voice_logger.add_watch_channel(interaction.guild.id, voice.id)
+    seeded = await bot.voice_logger.seed_channel_members(interaction.guild, voice)
+    extra = f" (`{seeded} member` di room langsung mulai dicatat durasinya)" if seeded > 0 else ""
+    await interaction.response.send_message(
+        f"✅ Voice channel {voice.mention} ditambahkan ke daftar pantauan log durasi.{extra}",
+        ephemeral=True,
+    )
+
+
+@voicelog_group.command(name="unwatch", description="➖ Hentikan pemantauan durasi untuk sebuah voice channel")
+@app_commands.describe(voice="Voice/Stage channel yang ingin dihapus dari pantauan")
+async def voicelog_unwatch(
+    interaction: discord.Interaction,
+    voice: Union[discord.VoiceChannel, discord.StageChannel],
+):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message("❌ Khusus **Admin / Pemilik Server**.", ephemeral=True)
+        return
+    removed = await bot.voice_logger.remove_watch_channel(interaction.guild.id, voice.id)
+    if removed:
+        await interaction.response.send_message(
+            f"🗑️ Voice channel {voice.mention} dihapus dari daftar pantauan.",
+            ephemeral=True,
+        )
+    else:
+        await interaction.response.send_message(
+            f"ℹ️ {voice.mention} memang tidak ada di daftar pantauan.",
+            ephemeral=True,
+        )
+
+
+@voicelog_group.command(name="lock", description="🔐 Kunci channel log voice yang aktif agar hanya Admin & Bot yang bisa baca")
+async def voicelog_lock(interaction: discord.Interaction):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message("❌ Khusus **Admin / Pemilik Server**.", ephemeral=True)
+        return
+    cfg = bot.voice_logger.get_config(interaction.guild.id)
+    if not cfg:
+        await interaction.response.send_message("⚠️ Belum ada konfigurasi `/voicelog set`.", ephemeral=True)
+        return
+    log_ch = interaction.guild.get_channel(cfg["log_channel_id"])
+    if not isinstance(log_ch, discord.TextChannel):
+        await interaction.response.send_message("❌ Channel log tidak ditemukan.", ephemeral=True)
+        return
+    if not interaction.guild.me or not interaction.guild.me.guild_permissions.manage_channels:
+        await interaction.response.send_message("❌ Bot membutuhkan izin **`Manage Channels`** untuk mengunci channel.", ephemeral=True)
+        return
+    await lock_channel_for_admin_only(interaction.guild, log_ch, actor=interaction.user)
+    await interaction.response.send_message(
+        f"🔐 Channel {log_ch.mention} berhasil dikunci! Sekarang hanya **Admin & Bot** yang bisa mengaksesnya.",
+        ephemeral=True,
+    )
+
+
+@voicelog_group.command(name="status", description="📊 Cek konfigurasi log durasi voice & daftar channel terpantau")
+async def voicelog_status(interaction: discord.Interaction):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message("❌ Khusus **Admin / Pemilik Server**.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        embed=_build_voicelog_status_embed(interaction.guild, bot.voice_logger),
+        ephemeral=True,
+    )
+
+
+@voicelog_group.command(name="active", description="🟢 Lihat siapa yang sedang naik di voice terpantau & durasinya saat ini")
+async def voicelog_active(interaction: discord.Interaction):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message("❌ Khusus **Admin / Pemilik Server**.", ephemeral=True)
+        return
+    now = time.time()
+    active_rows = [
+        (vcid, uid, joined_at)
+        for (gid, vcid, uid), joined_at in bot.voice_logger.active_sessions.items()
+        if gid == interaction.guild.id
+    ]
+    if not active_rows:
+        await interaction.response.send_message(
+            "⚪ Belum ada member yang sedang naik di voice channel terpantau saat ini.",
+            ephemeral=True,
+        )
+        return
+
+    lines = []
+    for vcid, uid, joined_at in sorted(active_rows, key=lambda x: x[2]):
+        dur = max(0, int(now - joined_at))
+        join_ts = int(joined_at)
+        lines.append(
+            f"• <@{uid}> di <#{vcid}> — ⏱️ **{format_voice_duration(dur)}** (`{format_hms(dur)}`) *(naik <t:{join_ts}:R>)*"
+        )
+    embed = styled_embed(
+        title="🟢 Sesi Voice Berjalan Saat Ini",
+        description="\n".join(lines[:25]),
+        color=Theme.SUCCESS,
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@voicelog_group.command(name="stats", description="🏆 Rekap total durasi member di voice channel tertentu (Khusus Admin)")
+@app_commands.describe(
+    voice="Filter untuk voice channel tertentu (opsional)",
+    limit="Jumlah member yang ditampilkan (default: 10)",
+)
+async def voicelog_stats(
+    interaction: discord.Interaction,
+    voice: Optional[Union[discord.VoiceChannel, discord.StageChannel]] = None,
+    limit: Optional[int] = 10,
+):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message("❌ Khusus **Admin / Pemilik Server**.", ephemeral=True)
+        return
+    limit = max(1, min(25, limit or 10))
+    rows = await database.get_voice_channel_leaderboard(
+        interaction.guild.id,
+        voice_channel_id=voice.id if voice else None,
+        limit=limit,
+    )
+    if not rows:
+        scope = f"di {voice.mention}" if voice else "di server ini"
+        await interaction.response.send_message(
+            f"⚪ Belum ada riwayat durasi voice yang tercatat {scope}.",
+            ephemeral=True,
+        )
+        return
+
+    lines = []
+    for idx, (uid, total_sec, sessions) in enumerate(rows, start=1):
+        medal = "🥇" if idx == 1 else ("🥈" if idx == 2 else ("🥉" if idx == 3 else f"`#{idx}`"))
+        lines.append(
+            f"{medal} <@{uid}> — **{format_voice_duration(int(total_sec))}** (`{format_hms(int(total_sec))}`) · `{sessions} sesi`"
+        )
+    title_scope = voice.name if voice else "Semua Voice Terpantau"
+    embed = styled_embed(
+        title=f"🏆 Rekap Durasi Voice — {title_scope}",
+        description="\n".join(lines),
+        color=Theme.INFO,
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@voicelog_group.command(name="history", description="📜 Riwayat sesi naik/turun voice terbaru (Khusus Admin)")
+@app_commands.describe(
+    member="Filter berdasarkan member tertentu (opsional)",
+    voice="Filter berdasarkan voice channel tertentu (opsional)",
+)
+async def voicelog_history(
+    interaction: discord.Interaction,
+    member: Optional[discord.Member] = None,
+    voice: Optional[Union[discord.VoiceChannel, discord.StageChannel]] = None,
+):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message("❌ Khusus **Admin / Pemilik Server**.", ephemeral=True)
+        return
+    rows = await database.get_voice_session_history(
+        interaction.guild.id,
+        voice_channel_id=voice.id if voice else None,
+        user_id=member.id if member else None,
+        limit=12,
+    )
+    if not rows:
+        await interaction.response.send_message("⚪ Belum ada riwayat sesi voice yang cocok.", ephemeral=True)
+        return
+
+    lines = []
+    for r in rows:
+        j_ts = int(r["joined_at"])
+        l_ts = int(r["left_at"])
+        lines.append(
+            f"• <@{r['user_id']}> di <#{r['voice_channel_id']}> — **{format_voice_duration(r['duration_seconds'])}** "
+            f"(<t:{j_ts}:t> → <t:{l_ts}:t>, <t:{l_ts}:R>)"
+        )
+    embed = styled_embed(
+        title="📜 Riwayat Sesi Voice Terbaru (Admin)",
+        description="\n".join(lines),
+        color=Theme.INFO,
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@voicelog_group.command(name="off", description="⏹️ Matikan pencatatan log durasi voice di server ini")
+async def voicelog_off(interaction: discord.Interaction):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message("❌ Khusus **Admin / Pemilik Server**.", ephemeral=True)
+        return
+    disabled = await bot.voice_logger.disable_config(interaction.guild.id)
+    if disabled:
+        embed = styled_embed(
+            title="⏹️ Log Durasi Voice Dimatikan",
+            description="Bot tidak lagi mencatat aktivitas naik/turun voice channel di server ini.",
+            color=Theme.IDLE,
+        )
+    else:
+        embed = styled_embed(
+            title="ℹ️ Sudah Nonaktif",
+            description="Fitur log durasi voice memang belum aktif di server ini.",
+            color=Theme.INFO,
+        )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+bot.tree.add_command(voicelog_group)
+
+
 @bot.tree.command(name="help", description="📖 Panduan lengkap perintah dan fitur bot")
 async def cmd_help(interaction: discord.Interaction):
     embed = discord.Embed(
@@ -4778,6 +5270,7 @@ async def cmd_help(interaction: discord.Interaction):
             "`/join` · `/leave` — Kontrol voice bot 24/7\n"
             "`/voicestatus` — Pasang status voice channel\n"
             "`/loghapus set` — Log pesan dihapus & diedit\n"
+            "`/voicelog set` — Log durasi voice (Admin)\n"
             "`/mirror add` — Mirror chat via Webhook\n"
             "`/status` — Cek ping, uptime & memori\n"
             "\n"
