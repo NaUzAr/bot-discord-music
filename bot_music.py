@@ -406,12 +406,21 @@ def _build_voicelog_status_embed(guild: discord.Guild, vlogger: VoiceChannelLogg
     active_count = sum(1 for (gid, _, _) in vlogger.active_sessions if gid == guild.id)
     joins_str = "✅ Catat Naik & Turun" if cfg.get("log_joins", True) else "🔴 Hanya Saat Turun (+ Durasi)"
     bots_str = "✅ Ya" if cfg.get("ignore_bots", True) else "❌ Tidak"
+    live_on = cfg.get("live_panel", True)
+    live_msg_id = cfg.get("live_message_id")
+    if live_on and live_msg_id and log_ch:
+        live_str = f"✅ Aktif ([Buka Panel Live](https://discord.com/channels/{guild.id}/{log_ch.id}/{live_msg_id}))"
+    elif live_on:
+        live_str = "✅ Aktif (Menunggu pesan panel)"
+    else:
+        live_str = "⏹️ Mati (`/voicelog live`)"
 
     return styled_embed(
         title="🎙️ Status Log Durasi Voice (Admin)",
         description=(
             f"🟢 **Status:** Aktif\n"
             f"🔐 **Channel Log:** {ch_display}\n"
+            f"📡 **Panel Live Monitor:** {live_str}\n"
             f"🔊 **Voice Dipantau:** {targets_str}\n"
             f"📝 **Mode Log:** {joins_str}\n"
             f"🤖 **Abaikan Bot:** {bots_str}\n"
@@ -627,6 +636,8 @@ class RythmVoiceBot(discord.Client):
             self.reconnect_loop.start()
         if not self.flush_voice_activity_loop.is_running():
             self.flush_voice_activity_loop.start()
+        if not self.refresh_voice_live_loop.is_running():
+            self.refresh_voice_live_loop.start()
 
         # Sinkronkan sesi log durasi voice terhadap member yang sedang di voice saat startup
         asyncio.create_task(self.voice_logger.sync_on_ready(self))
@@ -971,7 +982,18 @@ class RythmVoiceBot(discord.Client):
             sub = parts[1].lower() if len(parts) >= 2 else "status"
             if sub in ("status", "cek"):
                 await message.reply(embed=_build_voicelog_status_embed(message.guild, self.voice_logger))
-            elif sub in ("active", "aktif", "live"):
+            elif sub == "live":
+                cfg = self.voice_logger.get_config(message.guild.id)
+                if not cfg:
+                    await message.reply("⚠️ Belum ada konfigurasi `/voicelog set`.")
+                    return
+                await self.voice_logger.set_live_panel_enabled(message.guild.id, True)
+                msg = await self.voice_logger.refresh_live_panel(self, message.guild.id, force=True)
+                if msg:
+                    await message.reply(f"📡 Panel **Live Monitor Voice** aktif & diperbarui: {msg.jump_url}")
+                else:
+                    await message.reply("❌ Gagal mengirim panel Live Monitor (cek izin bot di channel log).")
+            elif sub in ("active", "aktif"):
                 now = time.time()
                 active_rows = [
                     (vcid, uid, joined_at)
@@ -1119,8 +1141,14 @@ class RythmVoiceBot(discord.Client):
             except Exception as e:
                 logger.error(f"Gagal mencatat voice activity batch: {e}")
 
+    @tasks.loop(seconds=60)
+    async def refresh_voice_live_loop(self):
+        """Perbarui panel Live Monitor Voice tiap 60 detik hanya jika ada member aktif di voice."""
+        await self.voice_logger.refresh_active_live_panels(self)
+
     @reconnect_loop.before_loop
     @flush_voice_activity_loop.before_loop
+    @refresh_voice_live_loop.before_loop
     async def before_loops(self):
         await self.wait_until_ready()
 
@@ -4873,6 +4901,7 @@ voicelog_group = app_commands.Group(
     pantau_semua="Pantau semua voice channel di server kecuali AFK? (default: Tidak)",
     log_masuk="Catat juga saat member naik (🟢), selain saat turun + durasi (🔴)? (default: Ya)",
     abaikan_bot="Abaikan akun bot? (default: Ya)",
+    live_panel="Tampilkan 1 pesan Live Monitor auto-update (anti rate-limit) di channel log? (default: Ya)",
 )
 async def voicelog_set(
     interaction: discord.Interaction,
@@ -4882,6 +4911,7 @@ async def voicelog_set(
     pantau_semua: bool = False,
     log_masuk: bool = True,
     abaikan_bot: bool = True,
+    live_panel: bool = True,
 ):
     if not interaction.guild or not _is_strict_admin(interaction.user):
         await interaction.response.send_message(
@@ -4955,6 +4985,7 @@ async def voicelog_set(
         log_joins=log_masuk,
         ignore_bots=abaikan_bot,
         watch_all=pantau_semua,
+        live_panel=live_panel,
     )
 
     seeded = 0
@@ -4965,6 +4996,10 @@ async def voicelog_set(
         for ch in list(guild.voice_channels) + list(guild.stage_channels):
             if bot.voice_logger.is_channel_watched(guild, ch):
                 seeded += await bot.voice_logger.seed_channel_members(guild, ch)
+
+    live_msg = None
+    if live_panel:
+        live_msg = await bot.voice_logger.refresh_live_panel(bot, guild.id, force=True)
 
     targets = bot.voice_logger.get_watched_channels(guild.id)
     if pantau_semua:
@@ -4983,12 +5018,18 @@ async def voicelog_set(
     )
     created_note = " *(baru dibuat otomatis)*" if created_new else (" *(baru dikunci)*" if locked_now else "")
     seed_note = f"\n👥 **Member Sedang di Voice Saat Ini:** `{seeded} orang` langsung mulai dihitung durasinya." if seeded > 0 else ""
+    live_note = (
+        f"Aktif ([Buka Panel Ter-pin]({live_msg.jump_url}))"
+        if live_msg
+        else ("Aktif" if live_panel else "Mati")
+    )
 
     embed = styled_embed(
         title="✅ Log Durasi Voice Channel Aktif",
         description=(
             f"📺 **Channel Log:** {channel_log.mention}{created_note}\n"
             f"🛡️ **Akses Channel:** {priv_note}\n"
+            f"📡 **Live Monitor:** {live_note}\n"
             f"🔊 **Voice Dipantau:** {target_label}\n"
             f"📝 **Mode Log:** `{'Naik + Turun & Durasi' if log_masuk else 'Hanya Turun & Durasi'}`\n"
             f"🤖 **Abaikan Bot:** `{'Ya' if abaikan_bot else 'Tidak'}`"
@@ -5018,6 +5059,7 @@ async def voicelog_watch(
 
     await bot.voice_logger.add_watch_channel(interaction.guild.id, voice.id)
     seeded = await bot.voice_logger.seed_channel_members(interaction.guild, voice)
+    await bot.voice_logger.refresh_live_panel(bot, interaction.guild.id, force=False)
     extra = f" (`{seeded} member` di room langsung mulai dicatat durasinya)" if seeded > 0 else ""
     await interaction.response.send_message(
         f"✅ Voice channel {voice.mention} ditambahkan ke daftar pantauan log durasi.{extra}",
@@ -5036,6 +5078,7 @@ async def voicelog_unwatch(
         return
     removed = await bot.voice_logger.remove_watch_channel(interaction.guild.id, voice.id)
     if removed:
+        await bot.voice_logger.refresh_live_panel(bot, interaction.guild.id, force=False)
         await interaction.response.send_message(
             f"🗑️ Voice channel {voice.mention} dihapus dari daftar pantauan.",
             ephemeral=True,
@@ -5079,6 +5122,47 @@ async def voicelog_status(interaction: discord.Interaction):
         embed=_build_voicelog_status_embed(interaction.guild, bot.voice_logger),
         ephemeral=True,
     )
+
+
+@voicelog_group.command(name="live", description="📡 Kelola atau refresh panel Live Monitor Voice (event-driven + anti rate-limit)")
+@app_commands.describe(aktif="Aktifkan/matikan Live Monitor (kosongkan untuk refresh & kirim ulang jika hilang)")
+async def voicelog_live(
+    interaction: discord.Interaction,
+    aktif: Optional[bool] = None,
+):
+    if not interaction.guild or not _is_strict_admin(interaction.user):
+        await interaction.response.send_message("❌ Khusus **Admin / Pemilik Server**.", ephemeral=True)
+        return
+    cfg = bot.voice_logger.get_config(interaction.guild.id)
+    if not cfg:
+        await interaction.response.send_message(
+            "⚠️ Aktifkan dulu via `/voicelog set`.",
+            ephemeral=True,
+        )
+        return
+
+    if aktif is False:
+        await bot.voice_logger.set_live_panel_enabled(interaction.guild.id, False)
+        await interaction.response.send_message(
+            "⏹️ Panel **Live Monitor Voice** dimatikan (log masuk/keluar tetap berjalan).",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    await bot.voice_logger.set_live_panel_enabled(interaction.guild.id, True)
+    msg = await bot.voice_logger.refresh_live_panel(bot, interaction.guild.id, force=True)
+    if msg:
+        await interaction.followup.send(
+            f"📡 Panel **Live Monitor Voice** aktif & ter-pin: {msg.jump_url}\n"
+            f"*(Auto-update tiap ada perubahan + refresh 60 detik selama ada member online; 0 request API saat kosong).*",
+            ephemeral=True,
+        )
+    else:
+        await interaction.followup.send(
+            "❌ Gagal memperbarui panel Live Monitor. Pastikan bot memiliki izin `View Channel`, `Send Messages`, dan `Embed Links` di channel log.",
+            ephemeral=True,
+        )
 
 
 @voicelog_group.command(name="active", description="🟢 Lihat siapa yang sedang naik di voice terpantau & durasinya saat ini")

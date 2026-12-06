@@ -127,10 +127,19 @@ async def init_db():
                 log_channel_id INTEGER NOT NULL,
                 log_joins INTEGER DEFAULT 1,
                 ignore_bots INTEGER DEFAULT 1,
-                watch_all INTEGER DEFAULT 0
+                watch_all INTEGER DEFAULT 0,
+                live_panel INTEGER DEFAULT 1,
+                live_message_id INTEGER
             )
             """
         )
+        # Migrasi aman untuk DB yang sudah dibuat sebelum fitur live_panel
+        async with db.execute("PRAGMA table_info(voice_log_settings)") as cursor:
+            vl_cols = {row[1] for row in await cursor.fetchall()}
+        if "live_panel" not in vl_cols:
+            await db.execute("ALTER TABLE voice_log_settings ADD COLUMN live_panel INTEGER DEFAULT 1")
+        if "live_message_id" not in vl_cols:
+            await db.execute("ALTER TABLE voice_log_settings ADD COLUMN live_message_id INTEGER")
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS voice_log_targets (
@@ -798,18 +807,24 @@ async def set_voice_log_config(
     log_joins: bool = True,
     ignore_bots: bool = True,
     watch_all: bool = False,
+    live_panel: bool = True,
 ):
     """Simpan atau perbarui konfigurasi log durasi voice untuk sebuah server."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
-            INSERT INTO voice_log_settings (guild_id, log_channel_id, log_joins, ignore_bots, watch_all)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO voice_log_settings (guild_id, log_channel_id, log_joins, ignore_bots, watch_all, live_panel)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
+                live_message_id = CASE
+                    WHEN voice_log_settings.log_channel_id = excluded.log_channel_id THEN voice_log_settings.live_message_id
+                    ELSE NULL
+                END,
                 log_channel_id = excluded.log_channel_id,
                 log_joins = excluded.log_joins,
                 ignore_bots = excluded.ignore_bots,
-                watch_all = excluded.watch_all
+                watch_all = excluded.watch_all,
+                live_panel = excluded.live_panel
             """,
             (
                 guild_id,
@@ -817,9 +832,36 @@ async def set_voice_log_config(
                 1 if log_joins else 0,
                 1 if ignore_bots else 0,
                 1 if watch_all else 0,
+                1 if live_panel else 0,
             ),
         )
         await db.commit()
+
+
+async def update_voice_log_live_message(guild_id: int, message_id: Optional[int]):
+    """Simpan ID pesan panel Live Monitor voice untuk sebuah server."""
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE voice_log_settings SET live_message_id = ? WHERE guild_id = ?",
+                (message_id, guild_id),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.error(f"Gagal update live_message_id guild {guild_id}: {e}")
+
+
+async def set_voice_log_live_panel(guild_id: int, enabled: bool):
+    """Aktifkan atau nonaktifkan panel Live Monitor voice."""
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE voice_log_settings SET live_panel = ? WHERE guild_id = ?",
+                (1 if enabled else 0, guild_id),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.error(f"Gagal mengubah status live_panel guild {guild_id}: {e}")
 
 
 async def disable_voice_log(guild_id: int) -> bool:
@@ -841,7 +883,11 @@ async def get_all_voice_log_configs() -> Dict[int, Dict[str, Any]]:
     try:
         async with aiosqlite.connect(DB_PATH) as db:
             async with db.execute(
-                "SELECT guild_id, log_channel_id, log_joins, ignore_bots, watch_all FROM voice_log_settings"
+                """
+                SELECT guild_id, log_channel_id, log_joins, ignore_bots,
+                       watch_all, COALESCE(live_panel, 1), live_message_id
+                FROM voice_log_settings
+                """
             ) as cursor:
                 for row in await cursor.fetchall():
                     result[row[0]] = {
@@ -850,6 +896,8 @@ async def get_all_voice_log_configs() -> Dict[int, Dict[str, Any]]:
                         "log_joins": bool(row[2]),
                         "ignore_bots": bool(row[3]),
                         "watch_all": bool(row[4]),
+                        "live_panel": bool(row[5]),
+                        "live_message_id": row[6],
                     }
     except Exception as e:
         logger.error(f"Gagal memuat voice log configs: {e}")
